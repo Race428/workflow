@@ -728,6 +728,7 @@ describe('Storage (Postgres integration)', () => {
         const result1 = await events.create(testRunId, {
           eventType: 'hook_created',
           correlationId,
+          eventData: { token: 'test-token-1' },
         });
 
         await new Promise((resolve) => setTimeout(resolve, 2));
@@ -903,6 +904,7 @@ describe('Storage (Postgres integration)', () => {
         const createdResult = await events.create(testRunId, {
           eventType: 'hook_created' as const,
           correlationId: hookId,
+          eventData: { token: 'lifecycle-test-token' },
         });
 
         await new Promise((resolve) => setTimeout(resolve, 2));

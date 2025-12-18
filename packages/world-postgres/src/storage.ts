@@ -303,13 +303,22 @@ export function createEventsStorage(drizzle: Drizzle): Storage['events'] {
       // Handle step_started event: update step status
       if (data.eventType === 'step_started') {
         const eventData = (data as any).eventData as { attempt?: number };
+        const attempt = eventData?.attempt ?? 1;
+        // Only set startedAt on first attempt - preserve original start time on retries
+        const updateData: {
+          status: 'running';
+          attempt: number;
+          startedAt?: Date;
+        } = {
+          status: 'running',
+          attempt,
+        };
+        if (attempt === 1) {
+          updateData.startedAt = now;
+        }
         const [stepValue] = await drizzle
           .update(Schema.steps)
-          .set({
-            status: 'running',
-            startedAt: now,
-            attempt: eventData?.attempt ?? 1,
-          })
+          .set(updateData)
           .where(
             and(
               eq(Schema.steps.runId, effectiveRunId),
