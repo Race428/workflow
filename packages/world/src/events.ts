@@ -265,6 +265,17 @@ export type Event = z.infer<typeof EventSchema>;
 export type CreateEventRequest = z.infer<typeof CreateEventSchema>;
 export type HookReceivedEvent = z.infer<typeof HookReceivedEventSchema>;
 
+// Export specific event types for type-safe function overloads
+export type RunCreatedEvent = z.infer<typeof RunCreatedEventSchema>;
+
+/**
+ * Event request types that require an existing runId (all events except run_created)
+ */
+export type CreateEventWithRunIdRequest = Exclude<
+  CreateEventRequest,
+  RunCreatedEvent
+>;
+
 export interface CreateEventParams {
   resolveData?: ResolveData;
 }

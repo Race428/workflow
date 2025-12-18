@@ -1,10 +1,11 @@
 import type {
   CreateEventParams,
-  CreateEventRequest,
+  CreateEventWithRunIdRequest,
   Event,
   EventResult,
   ListEventsByCorrelationIdParams,
   ListEventsParams,
+  RunCreatedEvent,
 } from './events.js';
 import type { GetHookParams, Hook, ListHooksParams } from './hooks.js';
 import type { Queue } from './queue.js';
@@ -68,22 +69,35 @@ export interface Storage {
 
   events: {
     /**
-     * Create an event and atomically update the corresponding entity.
+     * Create a run_created event to start a new workflow run.
+     * The runId parameter must be null - the server generates and returns the runId.
+     *
+     * @param runId - Must be null for run_created events
+     * @param data - The run_created event data
+     * @param params - Optional parameters for event creation
+     * @returns Promise resolving to the created event and run entity
+     */
+    create(
+      runId: null,
+      data: RunCreatedEvent,
+      params?: CreateEventParams
+    ): Promise<EventResult>;
+
+    /**
+     * Create an event for an existing workflow run and atomically update the entity.
      * Returns both the event and the affected entity (run/step/hook).
      *
-     * For run_created events, the runId parameter should be null -
-     * the server will generate and return the runId.
-     *
-     * @param runId - The workflow run ID (null for run_created events)
+     * @param runId - The workflow run ID (required for all events except run_created)
      * @param data - The event to create
      * @param params - Optional parameters for event creation
      * @returns Promise resolving to the created event and affected entity
      */
     create(
-      runId: string | null,
-      data: CreateEventRequest,
+      runId: string,
+      data: CreateEventWithRunIdRequest,
       params?: CreateEventParams
     ): Promise<EventResult>;
+
     list(params: ListEventsParams): Promise<PaginatedResponse<Event>>;
     listByCorrelationId(
       params: ListEventsByCorrelationIdParams
