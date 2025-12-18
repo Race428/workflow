@@ -420,6 +420,7 @@ export function createStorage(basedir: string): Storage {
                   typeof failedData.error === 'string'
                     ? failedData.error
                     : (failedData.error?.message ?? 'Unknown error'),
+                stack: failedData.error?.stack,
                 code: failedData.errorCode,
               },
               completedAt: now,
@@ -684,16 +685,6 @@ export function createStorage(basedir: string): Storage {
           step,
           hook,
         };
-      },
-
-      async createBatch(runId, data, params): Promise<EventResult[]> {
-        // createBatch is just a sequential loop over create() to ensure monotonic ULIDs
-        const results: EventResult[] = [];
-        for (const eventData of data) {
-          const result = await this.create(runId, eventData, params);
-          results.push(result);
-        }
-        return results;
       },
 
       async list(params) {

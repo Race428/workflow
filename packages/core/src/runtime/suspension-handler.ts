@@ -30,7 +30,7 @@ export interface SuspensionHandlerResult {
 /**
  * Handles a workflow suspension by processing all pending operations (hooks, steps, waits).
  * Uses an event-sourced architecture where entities (steps, hooks) are created atomically
- * with their corresponding events via createBatch.
+ * with their corresponding events via events.create().
  *
  * Processing order:
  * 1. Hooks are processed first to prevent race conditions with webhook receivers
@@ -72,16 +72,16 @@ export async function handleSuspension({
   });
 
   // Process hooks first to prevent race conditions with webhook receivers
-  if (hookEvents.length > 0) {
+  for (const hookEvent of hookEvents) {
     try {
-      await world.events.createBatch(runId, hookEvents);
+      await world.events.create(runId, hookEvent);
     } catch (err) {
       if (WorkflowAPIError.is(err)) {
         if (err.status === 409) {
-          console.warn(`Some hooks already exist, continuing: ${err.message}`);
+          console.warn(`Hook already exists, continuing: ${err.message}`);
         } else if (err.status === 410) {
           console.warn(
-            `Workflow run "${runId}" has already completed, skipping hooks: ${err.message}`
+            `Workflow run "${runId}" has already completed, skipping hook: ${err.message}`
           );
         } else {
           throw err;
@@ -128,36 +128,35 @@ export async function handleSuspension({
       },
     }));
 
-  // Process steps and waits in parallel
+  // Process steps and waits
   const ops: Promise<void>[] = [];
 
-  await Promise.all([
-    // Create step events (World creates step entities atomically)
-    // Only for steps that don't already have a step_created event
-    stepEvents.length > 0
-      ? world.events.createBatch(runId, stepEvents).catch((err) => {
-          if (WorkflowAPIError.is(err) && err.status === 409) {
-            console.warn(
-              `Some steps already exist, continuing: ${err.message}`
-            );
-          } else {
-            throw err;
-          }
-        })
-      : Promise.resolve(),
-    // Create wait events
-    waitEvents.length > 0
-      ? world.events.createBatch(runId, waitEvents).catch((err) => {
-          if (WorkflowAPIError.is(err) && err.status === 409) {
-            console.warn(
-              `Some waits already exist, continuing: ${err.message}`
-            );
-          } else {
-            throw err;
-          }
-        })
-      : Promise.resolve(),
-  ]);
+  // Create step events (World creates step entities atomically)
+  // Only for steps that don't already have a step_created event
+  for (const stepEvent of stepEvents) {
+    try {
+      await world.events.create(runId, stepEvent);
+    } catch (err) {
+      if (WorkflowAPIError.is(err) && err.status === 409) {
+        console.warn(`Step already exists, continuing: ${err.message}`);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  // Create wait events
+  for (const waitEvent of waitEvents) {
+    try {
+      await world.events.create(runId, waitEvent);
+    } catch (err) {
+      if (WorkflowAPIError.is(err) && err.status === 409) {
+        console.warn(`Wait already exists, continuing: ${err.message}`);
+      } else {
+        throw err;
+      }
+    }
+  }
 
   // Queue step execution messages for ALL pending steps
   // (both newly created and those with existing step_created events)
