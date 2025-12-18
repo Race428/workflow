@@ -101,15 +101,18 @@ export async function getWorkflowRunEvents(
 }
 
 export async function createWorkflowRunEvent(
-  id: string,
+  id: string | null,
   data: CreateEventRequest,
   params?: CreateEventParams,
   config?: APIConfig
 ): Promise<EventResult> {
   const resolveData = params?.resolveData ?? DEFAULT_RESOLVE_DATA_OPTION;
 
+  // For run_created events, runId is null - use "null" string in the URL path
+  const runIdPath = id === null ? 'null' : id;
+
   const result = await makeRequest({
-    endpoint: `/v1/runs/${id}/events`,
+    endpoint: `/v2/runs/${runIdPath}/events`,
     options: {
       method: 'POST',
       body: JSON.stringify(data, dateToStringReplacer),

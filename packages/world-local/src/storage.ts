@@ -309,10 +309,14 @@ export function createStorage(basedir: string): Storage {
         const eventId = `evnt_${monotonicUlid()}`;
         const now = new Date();
 
-        // For run_created events, generate runId server-side
-        let effectiveRunId = runId;
+        // For run_created events, generate runId server-side if null or empty
+        let effectiveRunId: string;
         if (data.eventType === 'run_created' && (!runId || runId === '')) {
           effectiveRunId = `wrun_${monotonicUlid()}`;
+        } else if (!runId) {
+          throw new Error('runId is required for non-run_created events');
+        } else {
+          effectiveRunId = runId;
         }
 
         const event: Event = {

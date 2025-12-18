@@ -71,16 +71,16 @@ export interface Storage {
      * Create an event and atomically update the corresponding entity.
      * Returns both the event and the affected entity (run/step/hook).
      *
-     * For run_created events, the runId parameter should be omitted or empty -
+     * For run_created events, the runId parameter should be null -
      * the server will generate and return the runId.
      *
-     * @param runId - The workflow run ID (empty string for run_created events)
+     * @param runId - The workflow run ID (null for run_created events)
      * @param data - The event to create
      * @param params - Optional parameters for event creation
      * @returns Promise resolving to the created event and affected entity
      */
     create(
-      runId: string,
+      runId: string | null,
       data: CreateEventRequest,
       params?: CreateEventParams
     ): Promise<EventResult>;

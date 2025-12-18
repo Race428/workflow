@@ -173,10 +173,14 @@ export function createEventsStorage(drizzle: Drizzle): Storage['events'] {
     async create(runId, data, params): Promise<EventResult> {
       const eventId = `wevt_${ulid()}`;
 
-      // For run_created events, generate runId server-side if not provided
-      let effectiveRunId = runId;
+      // For run_created events, generate runId server-side if null or empty
+      let effectiveRunId: string;
       if (data.eventType === 'run_created' && (!runId || runId === '')) {
         effectiveRunId = `wrun_${ulid()}`;
+      } else if (!runId) {
+        throw new Error('runId is required for non-run_created events');
+      } else {
+        effectiveRunId = runId;
       }
 
       // Track entity created/updated for EventResult
