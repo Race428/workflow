@@ -2,12 +2,16 @@ import {
   type CreateEventParams,
   type CreateEventRequest,
   type Event,
+  type EventResult,
   EventSchema,
   EventTypeSchema,
+  HookSchema,
   type ListEventsByCorrelationIdParams,
   type ListEventsParams,
   type PaginatedResponse,
   PaginatedResponseSchema,
+  StepSchema,
+  WorkflowRunSchema,
 } from '@workflow/world';
 import z from 'zod';
 import type { APIConfig } from './utils.js';
@@ -25,6 +29,14 @@ function filterEventData(event: any, resolveData: 'none' | 'all'): Event {
   }
   return event;
 }
+
+// Schema for EventResult returned by events.create
+const EventResultSchema = z.object({
+  event: EventSchema,
+  run: WorkflowRunSchema.optional(),
+  step: StepSchema.optional(),
+  hook: HookSchema.optional(),
+});
 
 // Would usually "EventSchema.omit({ eventData: true })" but that doesn't work
 // on zod unions. Re-creating the schema manually.
@@ -93,18 +105,55 @@ export async function createWorkflowRunEvent(
   data: CreateEventRequest,
   params?: CreateEventParams,
   config?: APIConfig
-): Promise<Event> {
+): Promise<EventResult> {
   const resolveData = params?.resolveData ?? DEFAULT_RESOLVE_DATA_OPTION;
 
-  const event = await makeRequest({
+  const result = await makeRequest({
     endpoint: `/v1/runs/${id}/events`,
     options: {
       method: 'POST',
       body: JSON.stringify(data, dateToStringReplacer),
     },
     config,
-    schema: EventSchema,
+    schema: EventResultSchema,
   });
 
-  return filterEventData(event, resolveData);
+  return {
+    ...result,
+    event: filterEventData(result.event, resolveData),
+  };
+}
+
+export async function createWorkflowRunEventBatch(
+  id: string,
+  data: CreateEventRequest[],
+  params?: CreateEventParams,
+  config?: APIConfig
+): Promise<EventResult[]> {
+  if (data.length === 0) {
+    return [];
+  }
+
+  const resolveData = params?.resolveData ?? DEFAULT_RESOLVE_DATA_OPTION;
+
+  // TODO: Use a dedicated batch endpoint when available on the server
+  // For now, create events in parallel for improved performance
+  const results = await Promise.all(
+    data.map((eventData) =>
+      makeRequest({
+        endpoint: `/v1/runs/${id}/events`,
+        options: {
+          method: 'POST',
+          body: JSON.stringify(eventData, dateToStringReplacer),
+        },
+        config,
+        schema: EventResultSchema,
+      })
+    )
+  );
+
+  return results.map((result: any) => ({
+    ...result,
+    event: filterEventData(result.event, resolveData),
+  }));
 }

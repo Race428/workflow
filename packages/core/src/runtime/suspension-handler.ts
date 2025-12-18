@@ -1,6 +1,6 @@
 import { waitUntil } from '@vercel/functions';
 import { WorkflowAPIError } from '@workflow/errors';
-import type { World } from '@workflow/world';
+import type { CreateEventRequest, World } from '@workflow/world';
 import type {
   HookInvocationQueueItem,
   StepInvocationQueueItem,
@@ -27,98 +27,143 @@ export interface SuspensionHandlerResult {
   timeoutSeconds?: number;
 }
 
-interface ProcessHookParams {
-  queueItem: HookInvocationQueueItem;
-  world: World;
-  runId: string;
-  globalThis: typeof globalThis;
-}
-
 /**
- * Processes a single hook by creating it in the database and event log.
+ * Handles a workflow suspension by processing all pending operations (hooks, steps, waits).
+ * Uses an event-sourced architecture where entities (steps, hooks) are created atomically
+ * with their corresponding events via createBatch.
+ *
+ * Processing order:
+ * 1. Hooks are processed first to prevent race conditions with webhook receivers
+ * 2. Steps and waits are processed in parallel after hooks complete
  */
-async function processHook({
-  queueItem,
-  world,
-  runId,
-  globalThis,
-}: ProcessHookParams): Promise<void> {
-  try {
-    // Create hook in database
-    const hookMetadata =
-      typeof queueItem.metadata === 'undefined'
-        ? undefined
-        : dehydrateStepArguments(queueItem.metadata, globalThis);
-    await world.hooks.create(runId, {
-      hookId: queueItem.correlationId,
-      token: queueItem.token,
-      metadata: hookMetadata,
-    });
-
-    // Create hook_created event in event log
-    await world.events.create(runId, {
-      eventType: 'hook_created',
-      correlationId: queueItem.correlationId,
-    });
-  } catch (err) {
-    if (WorkflowAPIError.is(err)) {
-      if (err.status === 409) {
-        // Hook already exists (duplicate hook_id constraint), so we can skip it
-        console.warn(
-          `Hook with correlation ID "${queueItem.correlationId}" already exists, skipping: ${err.message}`
-        );
-        return;
-      } else if (err.status === 410) {
-        // Workflow has already completed, so no-op
-        console.warn(
-          `Workflow run "${runId}" has already completed, skipping hook "${queueItem.correlationId}": ${err.message}`
-        );
-        return;
-      }
-    }
-    throw err;
-  }
-}
-
-interface ProcessStepParams {
-  queueItem: StepInvocationQueueItem;
-  world: World;
-  runId: string;
-  workflowName: string;
-  workflowStartedAt: number;
-  globalThis: typeof globalThis;
-}
-
-/**
- * Processes a single step by creating it in the database and queueing execution.
- */
-async function processStep({
-  queueItem,
+export async function handleSuspension({
+  suspension,
   world,
   runId,
   workflowName,
   workflowStartedAt,
-  globalThis,
-}: ProcessStepParams): Promise<void> {
-  const ops: Promise<void>[] = [];
-  const dehydratedInput = dehydrateStepArguments(
-    {
-      args: queueItem.args,
-      closureVars: queueItem.closureVars,
-    },
-    globalThis
+  span,
+}: SuspensionHandlerParams): Promise<SuspensionHandlerResult> {
+  // Separate queue items by type
+  const stepItems = suspension.steps.filter(
+    (item): item is StepInvocationQueueItem => item.type === 'step'
+  );
+  const hookItems = suspension.steps.filter(
+    (item): item is HookInvocationQueueItem => item.type === 'hook'
+  );
+  const waitItems = suspension.steps.filter(
+    (item): item is WaitInvocationQueueItem => item.type === 'wait'
   );
 
-  try {
-    const step = await world.steps.create(runId, {
-      stepId: queueItem.correlationId,
-      stepName: queueItem.stepName,
-      input: dehydratedInput as Serializable,
-    });
+  // Build hook_created events (World will atomically create hook entities)
+  const hookEvents: CreateEventRequest[] = hookItems.map((queueItem) => {
+    const hookMetadata =
+      typeof queueItem.metadata === 'undefined'
+        ? undefined
+        : dehydrateStepArguments(queueItem.metadata, suspension.globalThis);
+    return {
+      eventType: 'hook_created' as const,
+      correlationId: queueItem.correlationId,
+      eventData: {
+        token: queueItem.token,
+        metadata: hookMetadata,
+      },
+    };
+  });
 
+  // Process hooks first to prevent race conditions with webhook receivers
+  if (hookEvents.length > 0) {
+    try {
+      await world.events.createBatch(runId, hookEvents);
+    } catch (err) {
+      if (WorkflowAPIError.is(err)) {
+        if (err.status === 409) {
+          console.warn(`Some hooks already exist, continuing: ${err.message}`);
+        } else if (err.status === 410) {
+          console.warn(
+            `Workflow run "${runId}" has already completed, skipping hooks: ${err.message}`
+          );
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  // Build step_created events only for steps that haven't been created yet
+  // Steps with hasCreatedEvent=true already have their event in the log
+  const stepsNeedingCreation = stepItems.filter(
+    (queueItem) => !queueItem.hasCreatedEvent
+  );
+  const stepEvents: CreateEventRequest[] = stepsNeedingCreation.map(
+    (queueItem) => {
+      const dehydratedInput = dehydrateStepArguments(
+        {
+          args: queueItem.args,
+          closureVars: queueItem.closureVars,
+        },
+        suspension.globalThis
+      );
+      return {
+        eventType: 'step_created' as const,
+        correlationId: queueItem.correlationId,
+        eventData: {
+          stepName: queueItem.stepName,
+          input: dehydratedInput as Serializable,
+        },
+      };
+    }
+  );
+
+  // Build wait_created events (only for waits that haven't been created yet)
+  const waitEvents: CreateEventRequest[] = waitItems
+    .filter((queueItem) => !queueItem.hasCreatedEvent)
+    .map((queueItem) => ({
+      eventType: 'wait_created' as const,
+      correlationId: queueItem.correlationId,
+      eventData: {
+        resumeAt: queueItem.resumeAt,
+      },
+    }));
+
+  // Process steps and waits in parallel
+  const ops: Promise<void>[] = [];
+
+  await Promise.all([
+    // Create step events (World creates step entities atomically)
+    // Only for steps that don't already have a step_created event
+    stepEvents.length > 0
+      ? world.events.createBatch(runId, stepEvents).catch((err) => {
+          if (WorkflowAPIError.is(err) && err.status === 409) {
+            console.warn(
+              `Some steps already exist, continuing: ${err.message}`
+            );
+          } else {
+            throw err;
+          }
+        })
+      : Promise.resolve(),
+    // Create wait events
+    waitEvents.length > 0
+      ? world.events.createBatch(runId, waitEvents).catch((err) => {
+          if (WorkflowAPIError.is(err) && err.status === 409) {
+            console.warn(
+              `Some waits already exist, continuing: ${err.message}`
+            );
+          } else {
+            throw err;
+          }
+        })
+      : Promise.resolve(),
+  ]);
+
+  // Queue step execution messages for ALL pending steps
+  // (both newly created and those with existing step_created events)
+  for (const queueItem of stepItems) {
     waitUntil(
       Promise.all(ops).catch((opErr) => {
-        // Ignore expected client disconnect errors (e.g., browser refresh during streaming)
         const isAbortError =
           opErr?.name === 'AbortError' || opErr?.name === 'ResponseAborted';
         if (!isAbortError) throw opErr;
@@ -132,7 +177,7 @@ async function processStep({
         workflowName,
         workflowRunId: runId,
         workflowStartedAt,
-        stepId: step.stepId,
+        stepId: queueItem.correlationId,
         traceCarrier: await serializeTraceCarrier(),
         requestedAt: new Date(),
       },
@@ -140,128 +185,17 @@ async function processStep({
         idempotencyKey: queueItem.correlationId,
       }
     );
-  } catch (err) {
-    if (WorkflowAPIError.is(err) && err.status === 409) {
-      // Step already exists, so we can skip it
-      console.warn(
-        `Step "${queueItem.stepName}" with correlation ID "${queueItem.correlationId}" already exists, skipping: ${err.message}`
-      );
-      return;
-    }
-    throw err;
   }
-}
 
-interface ProcessWaitParams {
-  queueItem: WaitInvocationQueueItem;
-  world: World;
-  runId: string;
-}
-
-/**
- * Processes a single wait by creating the event and calculating timeout.
- * @returns The timeout in seconds, or null if the wait already exists.
- */
-async function processWait({
-  queueItem,
-  world,
-  runId,
-}: ProcessWaitParams): Promise<number | null> {
-  try {
-    // Only create wait_created event if it hasn't been created yet
-    if (!queueItem.hasCreatedEvent) {
-      await world.events.create(runId, {
-        eventType: 'wait_created',
-        correlationId: queueItem.correlationId,
-        eventData: {
-          resumeAt: queueItem.resumeAt,
-        },
-      });
-    }
-
-    // Calculate how long to wait before resuming
-    const now = Date.now();
-    const resumeAtMs = queueItem.resumeAt.getTime();
-    const delayMs = Math.max(1000, resumeAtMs - now);
-    return Math.ceil(delayMs / 1000);
-  } catch (err) {
-    if (WorkflowAPIError.is(err) && err.status === 409) {
-      // Wait already exists, so we can skip it
-      console.warn(
-        `Wait with correlation ID "${queueItem.correlationId}" already exists, skipping: ${err.message}`
-      );
-      return null;
-    }
-    throw err;
-  }
-}
-
-/**
- * Handles a workflow suspension by processing all pending operations (hooks, steps, waits).
- * Hooks are processed first to prevent race conditions, then steps and waits in parallel.
- */
-export async function handleSuspension({
-  suspension,
-  world,
-  runId,
-  workflowName,
-  workflowStartedAt,
-  span,
-}: SuspensionHandlerParams): Promise<SuspensionHandlerResult> {
-  // Separate queue items by type for parallel processing
-  const stepItems = suspension.steps.filter(
-    (item): item is StepInvocationQueueItem => item.type === 'step'
-  );
-  const hookItems = suspension.steps.filter(
-    (item): item is HookInvocationQueueItem => item.type === 'hook'
-  );
-  const waitItems = suspension.steps.filter(
-    (item): item is WaitInvocationQueueItem => item.type === 'wait'
-  );
-
-  // Process all hooks first to prevent race conditions
-  await Promise.all(
-    hookItems.map((queueItem) =>
-      processHook({
-        queueItem,
-        world,
-        runId,
-        globalThis: suspension.globalThis,
-      })
-    )
-  );
-
-  // Then process steps and waits in parallel
-  const [, waitTimeouts] = await Promise.all([
-    Promise.all(
-      stepItems.map((queueItem) =>
-        processStep({
-          queueItem,
-          world,
-          runId,
-          workflowName,
-          workflowStartedAt,
-          globalThis: suspension.globalThis,
-        })
-      )
-    ),
-    Promise.all(
-      waitItems.map((queueItem) =>
-        processWait({
-          queueItem,
-          world,
-          runId,
-        })
-      )
-    ),
-  ]);
-
-  // Find minimum timeout from waits
-  const minTimeoutSeconds = waitTimeouts.reduce<number | null>(
-    (min, timeout) => {
-      if (timeout === null) return min;
-      if (min === null) return timeout;
-      return Math.min(min, timeout);
+  // Calculate minimum timeout from waits
+  const now = Date.now();
+  const minTimeoutSeconds = waitItems.reduce<number | null>(
+    (min, queueItem) => {
+      const resumeAtMs = queueItem.resumeAt.getTime();
+      const delayMs = Math.max(1000, resumeAtMs - now);
+      const timeoutSeconds = Math.ceil(delayMs / 1000);
+      if (min === null) return timeoutSeconds;
+      return Math.min(min, timeoutSeconds);
     },
     null
   );
@@ -273,7 +207,6 @@ export async function handleSuspension({
     ...Attribute.WorkflowWaitsCreated(waitItems.length),
   });
 
-  // If we encountered any waits, return the minimum timeout
   if (minTimeoutSeconds !== null) {
     return { timeoutSeconds: minTimeoutSeconds };
   }

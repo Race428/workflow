@@ -70,22 +70,24 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           return EventConsumerResult.NotConsumed;
         }
 
+        if (event.eventType === 'step_created') {
+          // Step has been created (registered for execution) - mark as having event
+          // but keep in queue so suspension handler knows to queue execution without
+          // creating a duplicate step_created event
+          const queueItem = ctx.invocationsQueue.get(correlationId);
+          if (queueItem && queueItem.type === 'step') {
+            queueItem.hasCreatedEvent = true;
+          }
+          // Continue waiting for step_started/step_completed/step_failed events
+          return EventConsumerResult.Consumed;
+        }
+
         if (event.eventType === 'step_started') {
           // Step has started - so remove from the invocations queue (only on the first "step_started" event)
           if (!hasSeenStepStarted) {
             // O(1) lookup and delete using Map
-            if (ctx.invocationsQueue.has(correlationId)) {
-              ctx.invocationsQueue.delete(correlationId);
-            } else {
-              setTimeout(() => {
-                reject(
-                  new WorkflowRuntimeError(
-                    `Corrupted event log: step ${correlationId} (${stepName}) started but not found in invocation queue`
-                  )
-                );
-              }, 0);
-              return EventConsumerResult.Finished;
-            }
+            // Note: The step may have already been removed by step_created event processing
+            ctx.invocationsQueue.delete(correlationId);
             hasSeenStepStarted = true;
           }
           // If this is a subsequent "step_started" event (after a retry), we just consume it
@@ -105,7 +107,14 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
             // but we will consume the event
             return EventConsumerResult.Consumed;
           }
-        } else if (event.eventType === 'step_completed') {
+        }
+
+        if (event.eventType === 'step_retrying') {
+          // Step is being retried - just consume the event and wait for next step_started
+          return EventConsumerResult.Consumed;
+        }
+
+        if (event.eventType === 'step_completed') {
           // Step has already completed, so resolve the Promise with the cached result
           const hydratedResult = hydrateStepReturnValue(
             event.eventData.result,
@@ -115,17 +124,17 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
             resolve(hydratedResult);
           }, 0);
           return EventConsumerResult.Finished;
-        } else {
-          // An unexpected event type has been received, but it does belong to this step (matching `correlationId`)
-          setTimeout(() => {
-            reject(
-              new WorkflowRuntimeError(
-                `Unexpected event type: "${event.eventType}"`
-              )
-            );
-          }, 0);
-          return EventConsumerResult.Finished;
         }
+
+        // An unexpected event type has been received, but it does belong to this step (matching `correlationId`)
+        setTimeout(() => {
+          reject(
+            new WorkflowRuntimeError(
+              `Unexpected event type: "${event.eventType}"`
+            )
+          );
+        }, 0);
+        return EventConsumerResult.Finished;
       });
 
       return promise;

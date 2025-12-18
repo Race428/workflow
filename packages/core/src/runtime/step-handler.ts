@@ -123,14 +123,7 @@ const stepHandler = getWorldHandlers().createQueueHandler(
           if (attempt > maxRetries) {
             const errorMessage = `Step "${stepName}" exceeded max retries (${attempt} attempts)`;
             console.error(`[Workflows] "${workflowRunId}" - ${errorMessage}`);
-            // Update step status first (idempotent), then create event
-            await world.steps.update(workflowRunId, stepId, {
-              status: 'failed',
-              error: {
-                message: errorMessage,
-                stack: undefined,
-              },
-            });
+            // Fail the step via event (event-sourced architecture)
             await world.events.create(workflowRunId, {
               eventType: 'step_failed',
               correlationId: stepId,
@@ -192,15 +185,19 @@ const stepHandler = getWorldHandlers().createQueueHandler(
               return;
             }
 
-            await world.events.create(workflowRunId, {
-              eventType: 'step_started', // TODO: Replace with 'step_retrying'
+            // Start the step via event (event-sourced architecture)
+            const startResult = await world.events.create(workflowRunId, {
+              eventType: 'step_started',
               correlationId: stepId,
+              eventData: {
+                attempt,
+              },
             });
 
-            step = await world.steps.update(workflowRunId, stepId, {
-              attempt,
-              status: 'running',
-            });
+            // Use the step entity from the event response (no extra get call needed)
+            if (startResult.step) {
+              step = startResult.step;
+            }
 
             if (!step.startedAt) {
               throw new WorkflowRuntimeError(
@@ -257,16 +254,8 @@ const stepHandler = getWorldHandlers().createQueueHandler(
               })
             );
 
-            // Mark the step as completed first. This order is important. If a concurrent
-            // execution marked the step as complete, this request should throw, and
-            // this prevent the step_completed event in the event log
-            // TODO: this should really be atomic and handled by the world
-            await world.steps.update(workflowRunId, stepId, {
-              status: 'completed',
-              output: result as Serializable,
-            });
-
-            // Then, append the event log with the step result
+            // Complete the step via event (event-sourced architecture)
+            // The event creation atomically updates the step entity
             await world.events.create(workflowRunId, {
               eventType: 'step_completed',
               correlationId: stepId,
@@ -301,7 +290,7 @@ const stepHandler = getWorldHandlers().createQueueHandler(
               console.error(
                 `[Workflows] "${workflowRunId}" - Encountered \`FatalError\` while executing step "${stepName}":\n  > ${stackLines.join('\n    > ')}\n\nBubbling up error to parent workflow`
               );
-              // Fatal error - store the error in the event log and re-invoke the workflow
+              // Fail the step via event (event-sourced architecture)
               await world.events.create(workflowRunId, {
                 eventType: 'step_failed',
                 correlationId: stepId,
@@ -309,14 +298,6 @@ const stepHandler = getWorldHandlers().createQueueHandler(
                   error: String(err),
                   stack: errorStack,
                   fatal: true,
-                },
-              });
-              await world.steps.update(workflowRunId, stepId, {
-                status: 'failed',
-                error: {
-                  message: err.message || String(err),
-                  stack: errorStack,
-                  // TODO: include error codes when we define them
                 },
               });
 
@@ -340,6 +321,7 @@ const stepHandler = getWorldHandlers().createQueueHandler(
                   `[Workflows] "${workflowRunId}" - Encountered \`Error\` while executing step "${stepName}" (attempt ${attempt}):\n  > ${stackLines.join('\n    > ')}\n\n  Max retries reached\n  Bubbling error to parent workflow`
                 );
                 const errorMessage = `Step "${stepName}" failed after max retries: ${String(err)}`;
+                // Fail the step via event (event-sourced architecture)
                 await world.events.create(workflowRunId, {
                   eventType: 'step_failed',
                   correlationId: stepId,
@@ -347,13 +329,6 @@ const stepHandler = getWorldHandlers().createQueueHandler(
                     error: errorMessage,
                     stack: errorStack,
                     fatal: true,
-                  },
-                });
-                await world.steps.update(workflowRunId, stepId, {
-                  status: 'failed',
-                  error: {
-                    message: errorMessage,
-                    stack: errorStack,
                   },
                 });
 
@@ -373,6 +348,7 @@ const stepHandler = getWorldHandlers().createQueueHandler(
                     `[Workflows] "${workflowRunId}" - Encountered \`Error\` while executing step "${stepName}" (attempt ${attempt}):\n  > ${stackLines.join('\n    > ')}\n\n  This step has failed but will be retried`
                   );
                 }
+                // Log the failure in the event log (non-fatal, will retry)
                 await world.events.create(workflowRunId, {
                   eventType: 'step_failed',
                   correlationId: stepId,
@@ -382,11 +358,16 @@ const stepHandler = getWorldHandlers().createQueueHandler(
                   },
                 });
 
-                await world.steps.update(workflowRunId, stepId, {
-                  status: 'pending', // TODO: Should be "retrying" once we have that status
-                  ...(RetryableError.is(err) && {
-                    retryAfter: err.retryAfter,
-                  }),
+                // Set step to pending for retry via event (event-sourced architecture)
+                await world.events.create(workflowRunId, {
+                  eventType: 'step_retrying',
+                  correlationId: stepId,
+                  eventData: {
+                    attempt: attempt,
+                    ...(RetryableError.is(err) && {
+                      retryAfter: err.retryAfter,
+                    }),
+                  },
                 });
 
                 const timeoutSeconds = Math.max(

@@ -1,6 +1,7 @@
 import { WorkflowAPIError } from '@workflow/errors';
 import type {
   Event,
+  EventResult,
   Hook,
   ListEventsParams,
   ListHooksParams,
@@ -8,8 +9,6 @@ import type {
   ResolveData,
   Step,
   Storage,
-  UpdateStepRequest,
-  UpdateWorkflowRunRequest,
   WorkflowRun,
 } from '@workflow/world';
 import {
@@ -23,25 +22,6 @@ import { monotonicFactory } from 'ulid';
 import { type Drizzle, Schema } from './drizzle/index.js';
 import type { SerializedContent } from './drizzle/schema.js';
 import { compact } from './util.js';
-
-/**
- * Serialize a StructuredError object into a JSON string
- */
-function serializeRunError(data: UpdateWorkflowRunRequest): any {
-  if (!data.error) {
-    return data;
-  }
-
-  const { error, ...rest } = data;
-  return {
-    ...rest,
-    error: JSON.stringify({
-      message: error.message,
-      stack: error.stack,
-      code: error.code,
-    }),
-  };
-}
 
 /**
  * Deserialize error JSON string (or legacy flat fields) into a StructuredError object
@@ -88,25 +68,6 @@ function deserializeRunError(run: any): WorkflowRun {
 }
 
 /**
- * Serialize a StructuredError object into a JSON string for steps
- */
-function serializeStepError(data: UpdateStepRequest): any {
-  if (!data.error) {
-    return data;
-  }
-
-  const { error, ...rest } = data;
-  return {
-    ...rest,
-    error: JSON.stringify({
-      message: error.message,
-      stack: error.stack,
-      code: error.code,
-    }),
-  };
-}
-
-/**
  * Deserialize error JSON string (or legacy flat fields) into a StructuredError object for steps
  */
 function deserializeStepError(step: any): Step {
@@ -145,7 +106,6 @@ function deserializeStepError(step: any): Step {
 }
 
 export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
-  const ulid = monotonicFactory();
   const { runs } = Schema;
   const get = drizzle
     .select()
@@ -163,76 +123,6 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
       value.output ||= value.outputJson;
       value.input ||= value.inputJson;
       value.executionContext ||= value.executionContextJson;
-      const deserialized = deserializeRunError(compact(value));
-      const parsed = WorkflowRunSchema.parse(deserialized);
-      const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    },
-    async cancel(id, params) {
-      // TODO: we might want to guard this for only specific statuses
-      const [value] = await drizzle
-        .update(Schema.runs)
-        .set({ status: 'cancelled', completedAt: sql`now()` })
-        .where(eq(runs.runId, id))
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-      }
-
-      // Clean up all hooks for this run when cancelling
-      await drizzle.delete(Schema.hooks).where(eq(Schema.hooks.runId, id));
-
-      const deserialized = deserializeRunError(compact(value));
-      const parsed = WorkflowRunSchema.parse(deserialized);
-      const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    },
-    async pause(id, params) {
-      // TODO: we might want to guard this for only specific statuses
-      const [value] = await drizzle
-        .update(Schema.runs)
-        .set({ status: 'paused' })
-        .where(eq(runs.runId, id))
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-      }
-      const deserialized = deserializeRunError(compact(value));
-      const parsed = WorkflowRunSchema.parse(deserialized);
-      const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    },
-    async resume(id, params) {
-      // Fetch current run to check if startedAt is already set
-      const [currentRun] = await drizzle
-        .select()
-        .from(runs)
-        .where(eq(runs.runId, id))
-        .limit(1);
-
-      if (!currentRun) {
-        throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-      }
-
-      const updates: Partial<typeof runs._.inferInsert> = {
-        status: 'running',
-      };
-
-      // Only set startedAt the first time the run transitions to 'running'
-      if (!currentRun.startedAt) {
-        updates.startedAt = new Date();
-      }
-
-      const [value] = await drizzle
-        .update(Schema.runs)
-        .set(updates)
-        .where(and(eq(runs.runId, id), eq(runs.status, 'paused')))
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Paused run not found: ${id}`, {
-          status: 404,
-        });
-      }
       const deserialized = deserializeRunError(compact(value));
       const parsed = WorkflowRunSchema.parse(deserialized);
       const resolveData = params?.resolveData ?? 'all';
@@ -268,80 +158,6 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
         cursor: values.at(-1)?.runId ?? null,
       };
     },
-    async create(data) {
-      const runId = `wrun_${ulid()}`;
-      const [value] = await drizzle
-        .insert(runs)
-        .values({
-          runId,
-          input: data.input,
-          executionContext: data.executionContext as Record<
-            string,
-            unknown
-          > | null,
-          deploymentId: data.deploymentId,
-          status: 'pending',
-          workflowName: data.workflowName,
-        })
-        .onConflictDoNothing()
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Run ${runId} already exists`, {
-          status: 409,
-        });
-      }
-      return deserializeRunError(compact(value));
-    },
-    async update(id, data) {
-      // Fetch current run to check if startedAt is already set
-      const [currentRun] = await drizzle
-        .select()
-        .from(runs)
-        .where(eq(runs.runId, id))
-        .limit(1);
-
-      if (!currentRun) {
-        throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-      }
-
-      // Serialize the error field if present
-      const serialized = serializeRunError(data);
-
-      const updates: Partial<typeof runs._.inferInsert> = {
-        ...serialized,
-        output: data.output as SerializedContent,
-      };
-
-      // Only set startedAt the first time transitioning to 'running'
-      if (data.status === 'running' && !currentRun.startedAt) {
-        updates.startedAt = new Date();
-      }
-
-      const isBecomingTerminal =
-        data.status === 'completed' ||
-        data.status === 'failed' ||
-        data.status === 'cancelled';
-
-      if (isBecomingTerminal) {
-        updates.completedAt = new Date();
-      }
-
-      const [value] = await drizzle
-        .update(runs)
-        .set(updates)
-        .where(eq(runs.runId, id))
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-      }
-
-      // If transitioning to a terminal status, clean up all hooks for this run
-      if (isBecomingTerminal) {
-        await drizzle.delete(Schema.hooks).where(eq(Schema.hooks.runId, id));
-      }
-
-      return deserializeRunError(compact(value));
-    },
   };
 }
 
@@ -354,12 +170,258 @@ export function createEventsStorage(drizzle: Drizzle): Storage['events'] {
   const { events } = Schema;
 
   return {
-    async create(runId, data, params) {
+    async create(runId, data, params): Promise<EventResult> {
       const eventId = `wevt_${ulid()}`;
+
+      // For run_created events, generate runId server-side if not provided
+      let effectiveRunId = runId;
+      if (data.eventType === 'run_created' && (!runId || runId === '')) {
+        effectiveRunId = `wrun_${ulid()}`;
+      }
+
+      // Track entity created/updated for EventResult
+      let run: WorkflowRun | undefined;
+      let step: Step | undefined;
+      let hook: Hook | undefined;
+      const now = new Date();
+
+      // Handle run_created event: create the run entity atomically
+      if (data.eventType === 'run_created') {
+        const eventData = (data as any).eventData as {
+          deploymentId: string;
+          workflowName: string;
+          input: any[];
+          executionContext?: Record<string, any>;
+        };
+        const [runValue] = await drizzle
+          .insert(Schema.runs)
+          .values({
+            runId: effectiveRunId,
+            deploymentId: eventData.deploymentId,
+            workflowName: eventData.workflowName,
+            input: eventData.input as SerializedContent,
+            executionContext: eventData.executionContext as
+              | SerializedContent
+              | undefined,
+            status: 'pending',
+          })
+          .onConflictDoNothing()
+          .returning();
+        if (runValue) {
+          run = deserializeRunError(compact(runValue));
+        }
+      }
+
+      // Handle run_started event: update run status
+      if (data.eventType === 'run_started') {
+        const [runValue] = await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'running',
+            startedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId))
+          .returning();
+        if (runValue) {
+          run = deserializeRunError(compact(runValue));
+        }
+      }
+
+      // Handle run_completed event: update run status
+      if (data.eventType === 'run_completed') {
+        const eventData = (data as any).eventData as { output?: any };
+        const [runValue] = await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'completed',
+            output: eventData.output as SerializedContent | undefined,
+            completedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId))
+          .returning();
+        if (runValue) {
+          run = deserializeRunError(compact(runValue));
+        }
+      }
+
+      // Handle run_failed event: update run status
+      if (data.eventType === 'run_failed') {
+        const eventData = (data as any).eventData as {
+          error: any;
+          errorCode?: string;
+        };
+        const errorMessage =
+          typeof eventData.error === 'string'
+            ? eventData.error
+            : (eventData.error?.message ?? 'Unknown error');
+        const [runValue] = await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'failed',
+            error: errorMessage,
+            completedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId))
+          .returning();
+        if (runValue) {
+          run = deserializeRunError(compact(runValue));
+        }
+      }
+
+      // Handle step_created event: create step entity
+      if (data.eventType === 'step_created') {
+        const eventData = (data as any).eventData as {
+          stepName: string;
+          input: any;
+        };
+        const [stepValue] = await drizzle
+          .insert(Schema.steps)
+          .values({
+            runId: effectiveRunId,
+            stepId: data.correlationId!,
+            stepName: eventData.stepName,
+            input: eventData.input as SerializedContent,
+            status: 'pending',
+            attempt: 0,
+          })
+          .onConflictDoNothing()
+          .returning();
+        if (stepValue) {
+          step = deserializeStepError(compact(stepValue));
+        }
+      }
+
+      // Handle step_started event: update step status
+      if (data.eventType === 'step_started') {
+        const eventData = (data as any).eventData as { attempt?: number };
+        const [stepValue] = await drizzle
+          .update(Schema.steps)
+          .set({
+            status: 'running',
+            startedAt: now,
+            attempt: eventData?.attempt ?? 1,
+          })
+          .where(
+            and(
+              eq(Schema.steps.runId, effectiveRunId),
+              eq(Schema.steps.stepId, data.correlationId!)
+            )
+          )
+          .returning();
+        if (stepValue) {
+          step = deserializeStepError(compact(stepValue));
+        }
+      }
+
+      // Handle step_completed event: update step status
+      if (data.eventType === 'step_completed') {
+        const eventData = (data as any).eventData as { result?: any };
+        const [stepValue] = await drizzle
+          .update(Schema.steps)
+          .set({
+            status: 'completed',
+            output: eventData.result as SerializedContent | undefined,
+            completedAt: now,
+          })
+          .where(
+            and(
+              eq(Schema.steps.runId, effectiveRunId),
+              eq(Schema.steps.stepId, data.correlationId!)
+            )
+          )
+          .returning();
+        if (stepValue) {
+          step = deserializeStepError(compact(stepValue));
+        }
+      }
+
+      // Handle step_failed event: update step status
+      if (data.eventType === 'step_failed') {
+        const eventData = (data as any).eventData as {
+          error?: string;
+          stack?: string;
+          fatal?: boolean;
+        };
+        const updateData: Partial<typeof Schema.steps._.inferInsert> = {};
+        if (eventData.fatal) {
+          updateData.status = 'failed';
+          updateData.error = eventData.error;
+          updateData.completedAt = now;
+        }
+        // For non-fatal failures, we just log the event but don't change status
+        if (Object.keys(updateData).length > 0) {
+          const [stepValue] = await drizzle
+            .update(Schema.steps)
+            .set(updateData)
+            .where(
+              and(
+                eq(Schema.steps.runId, effectiveRunId),
+                eq(Schema.steps.stepId, data.correlationId!)
+              )
+            )
+            .returning();
+          if (stepValue) {
+            step = deserializeStepError(compact(stepValue));
+          }
+        }
+      }
+
+      // Handle step_retrying event: update step to pending for retry
+      if (data.eventType === 'step_retrying') {
+        const eventData = (data as any).eventData as {
+          attempt?: number;
+          retryAfter?: Date;
+        };
+        const [stepValue] = await drizzle
+          .update(Schema.steps)
+          .set({
+            status: 'pending',
+            retryAfter: eventData.retryAfter,
+          })
+          .where(
+            and(
+              eq(Schema.steps.runId, effectiveRunId),
+              eq(Schema.steps.stepId, data.correlationId!)
+            )
+          )
+          .returning();
+        if (stepValue) {
+          step = deserializeStepError(compact(stepValue));
+        }
+      }
+
+      // Handle hook_created event: create hook entity
+      if (data.eventType === 'hook_created') {
+        const eventData = (data as any).eventData as {
+          token: string;
+          metadata?: any;
+        };
+        const [hookValue] = await drizzle
+          .insert(Schema.hooks)
+          .values({
+            runId: effectiveRunId,
+            hookId: data.correlationId!,
+            token: eventData.token,
+            metadata: eventData.metadata as SerializedContent,
+            ownerId: '', // TODO: get from context
+            projectId: '', // TODO: get from context
+            environment: '', // TODO: get from context
+          })
+          .onConflictDoNothing()
+          .returning();
+        if (hookValue) {
+          hookValue.metadata ||= hookValue.metadataJson;
+          hook = HookSchema.parse(compact(hookValue));
+        }
+      }
+
       const [value] = await drizzle
         .insert(events)
         .values({
-          runId,
+          runId: effectiveRunId,
           eventId,
           correlationId: data.correlationId,
           eventType: data.eventType,
@@ -371,10 +433,226 @@ export function createEventsStorage(drizzle: Drizzle): Storage['events'] {
           status: 409,
         });
       }
-      const result = { ...data, ...value, runId, eventId };
+      const result = { ...data, ...value, runId: effectiveRunId, eventId };
       const parsed = EventSchema.parse(result);
       const resolveData = params?.resolveData ?? 'all';
-      return filterEventData(parsed, resolveData);
+      return { event: filterEventData(parsed, resolveData), run, step, hook };
+    },
+    async createBatch(runId, data, params): Promise<EventResult[]> {
+      if (data.length === 0) {
+        return [];
+      }
+
+      const resolveData = params?.resolveData ?? 'all';
+      const now = new Date();
+
+      // For run_created events, generate runId server-side if not provided
+      const hasRunCreated = data.some((e) => e.eventType === 'run_created');
+      let effectiveRunId = runId;
+      if (hasRunCreated && (!runId || runId === '')) {
+        effectiveRunId = `wrun_${ulid()}`;
+      }
+
+      // Separate events by type for entity creation
+      const runCreatedEvents = data.filter(
+        (e) => e.eventType === 'run_created'
+      );
+      const runStartedEvents = data.filter(
+        (e) => e.eventType === 'run_started'
+      );
+      const runCompletedEvents = data.filter(
+        (e) => e.eventType === 'run_completed'
+      );
+      const runFailedEvents = data.filter((e) => e.eventType === 'run_failed');
+      const runCancelledEvents = data.filter(
+        (e) => e.eventType === 'run_cancelled'
+      );
+      const runPausedEvents = data.filter((e) => e.eventType === 'run_paused');
+      const runResumedEvents = data.filter(
+        (e) => e.eventType === 'run_resumed'
+      );
+      const stepCreatedEvents = data.filter(
+        (e) => e.eventType === 'step_created'
+      );
+      const hookCreatedEvents = data.filter(
+        (e) => e.eventType === 'hook_created'
+      );
+
+      // Create run entities atomically with events
+      if (runCreatedEvents.length > 0) {
+        const runsToInsert = runCreatedEvents.map((eventData) => {
+          const runData = (eventData as any).eventData as {
+            deploymentId: string;
+            workflowName: string;
+            input: any[];
+            executionContext?: Record<string, any>;
+          };
+          return {
+            runId: effectiveRunId,
+            deploymentId: runData.deploymentId,
+            workflowName: runData.workflowName,
+            input: runData.input as SerializedContent,
+            executionContext: runData.executionContext as
+              | SerializedContent
+              | undefined,
+            status: 'pending' as const,
+          };
+        });
+        await drizzle
+          .insert(Schema.runs)
+          .values(runsToInsert)
+          .onConflictDoNothing();
+      }
+
+      // Update run status for run_started events
+      if (runStartedEvents.length > 0) {
+        await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'running',
+            startedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId));
+      }
+
+      // Update run status for run_completed events
+      if (runCompletedEvents.length > 0) {
+        const completedData = (runCompletedEvents[0] as any).eventData as {
+          output?: any;
+        };
+        await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'completed',
+            output: completedData.output as SerializedContent | undefined,
+            completedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId));
+      }
+
+      // Update run status for run_failed events
+      if (runFailedEvents.length > 0) {
+        const failedData = (runFailedEvents[0] as any).eventData as {
+          error: any;
+          errorCode?: string;
+        };
+        const errorMessage =
+          typeof failedData.error === 'string'
+            ? failedData.error
+            : (failedData.error?.message ?? 'Unknown error');
+        await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'failed',
+            error: errorMessage,
+            completedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId));
+      }
+
+      // Update run status for run_cancelled events
+      if (runCancelledEvents.length > 0) {
+        await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'cancelled',
+            completedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId));
+      }
+
+      // Update run status for run_paused events
+      if (runPausedEvents.length > 0) {
+        await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'paused',
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId));
+      }
+
+      // Update run status for run_resumed events
+      if (runResumedEvents.length > 0) {
+        await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'running',
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId));
+      }
+
+      // Create step entities atomically with events
+      if (stepCreatedEvents.length > 0) {
+        const stepsToInsert = stepCreatedEvents.map((eventData) => {
+          const stepData = (eventData as any).eventData as {
+            stepName: string;
+            input: any;
+          };
+          return {
+            runId: effectiveRunId,
+            stepId: eventData.correlationId!,
+            stepName: stepData.stepName,
+            input: stepData.input as SerializedContent,
+            status: 'pending' as const,
+            attempt: 0,
+          };
+        });
+        await drizzle
+          .insert(Schema.steps)
+          .values(stepsToInsert)
+          .onConflictDoNothing();
+      }
+
+      // Create hook entities atomically with events
+      if (hookCreatedEvents.length > 0) {
+        const hooksToInsert = hookCreatedEvents.map((eventData) => {
+          const hookData = (eventData as any).eventData as {
+            token: string;
+            metadata?: any;
+          };
+          return {
+            runId: effectiveRunId,
+            hookId: eventData.correlationId!,
+            token: hookData.token,
+            metadata: hookData.metadata as SerializedContent,
+            ownerId: '', // TODO: get from context
+            projectId: '', // TODO: get from context
+            environment: '', // TODO: get from context
+          };
+        });
+        await drizzle
+          .insert(Schema.hooks)
+          .values(hooksToInsert)
+          .onConflictDoNothing();
+      }
+
+      // Insert all events in a single batch query
+      const eventsToInsert = data.map((eventData) => ({
+        runId: effectiveRunId,
+        eventId: `wevt_${ulid()}`,
+        correlationId: eventData.correlationId,
+        eventType: eventData.eventType,
+        eventData: 'eventData' in eventData ? eventData.eventData : undefined,
+      }));
+
+      const values = await drizzle
+        .insert(events)
+        .values(eventsToInsert)
+        .returning({ eventId: events.eventId, createdAt: events.createdAt });
+
+      // Combine input data with returned values
+      // TODO: Return actual entity data from the database after entity creation is moved here
+      return data.map((eventData, i) => {
+        const result = { ...eventData, ...values[i], runId: effectiveRunId };
+        const parsed = EventSchema.parse(result);
+        return { event: filterEventData(parsed, resolveData) };
+      });
     },
     async list(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
       const limit = params?.pagination?.limit ?? 100;
@@ -468,30 +746,6 @@ export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
       const resolveData = params?.resolveData ?? 'all';
       return filterHookData(parsed, resolveData);
     },
-    async create(runId, data, params) {
-      const [value] = await drizzle
-        .insert(hooks)
-        .values({
-          runId,
-          hookId: data.hookId,
-          token: data.token,
-          metadata: data.metadata as SerializedContent,
-          ownerId: '', // TODO: get from context
-          projectId: '', // TODO: get from context
-          environment: '', // TODO: get from context
-        })
-        .onConflictDoNothing()
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Hook ${data.hookId} already exists`, {
-          status: 409,
-        });
-      }
-      value.metadata ||= value.metadataJson;
-      const parsed = HookSchema.parse(compact(value));
-      const resolveData = params?.resolveData ?? 'all';
-      return filterHookData(parsed, resolveData);
-    },
     async getByToken(token, params) {
       const [value] = await getByToken.execute({ token });
       if (!value) {
@@ -532,20 +786,6 @@ export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
         hasMore,
       };
     },
-    async dispose(hookId, params) {
-      const [value] = await drizzle
-        .delete(hooks)
-        .where(eq(hooks.hookId, hookId))
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Hook not found: ${hookId}`, {
-          status: 404,
-        });
-      }
-      const parsed = HookSchema.parse(compact(value));
-      const resolveData = params?.resolveData ?? 'all';
-      return filterHookData(parsed, resolveData);
-    },
   };
 }
 
@@ -553,28 +793,6 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
   const { steps } = Schema;
 
   return {
-    async create(runId, data) {
-      const [value] = await drizzle
-        .insert(steps)
-        .values({
-          runId,
-          stepId: data.stepId,
-          stepName: data.stepName,
-          input: data.input as SerializedContent,
-          status: 'pending',
-          attempt: 0,
-        })
-        .onConflictDoNothing()
-        .returning();
-
-      if (!value) {
-        throw new WorkflowAPIError(`Step ${data.stepId} already exists`, {
-          status: 409,
-        });
-      }
-      return deserializeStepError(compact(value));
-    },
-
     async get(runId, stepId, params) {
       // If runId is not provided, query only by stepId
       const whereClause = runId
@@ -597,47 +815,6 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
       const parsed = StepSchema.parse(deserialized);
       const resolveData = params?.resolveData ?? 'all';
       return filterStepData(parsed, resolveData);
-    },
-    async update(runId, stepId, data) {
-      // Fetch current step to check if startedAt is already set
-      const [currentStep] = await drizzle
-        .select()
-        .from(steps)
-        .where(and(eq(steps.stepId, stepId), eq(steps.runId, runId)))
-        .limit(1);
-
-      if (!currentStep) {
-        throw new WorkflowAPIError(`Step not found: ${stepId}`, {
-          status: 404,
-        });
-      }
-
-      // Serialize the error field if present
-      const serialized = serializeStepError(data);
-
-      const updates: Partial<typeof steps._.inferInsert> = {
-        ...serialized,
-        output: data.output as SerializedContent,
-      };
-      const now = new Date();
-      // Only set startedAt the first time the step transitions to 'running'
-      if (data.status === 'running' && !currentStep.startedAt) {
-        updates.startedAt = now;
-      }
-      if (data.status === 'completed' || data.status === 'failed') {
-        updates.completedAt = now;
-      }
-      const [value] = await drizzle
-        .update(steps)
-        .set(updates)
-        .where(and(eq(steps.stepId, stepId), eq(steps.runId, runId)))
-        .returning();
-      if (!value) {
-        throw new WorkflowAPIError(`Step not found: ${stepId}`, {
-          status: 404,
-        });
-      }
-      return deserializeStepError(compact(value));
     },
     async list(params) {
       const limit = params?.pagination?.limit ?? 20;
