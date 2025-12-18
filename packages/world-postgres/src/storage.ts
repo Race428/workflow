@@ -228,7 +228,7 @@ export function createEventsStorage(drizzle: Drizzle): Storage['events'] {
         }
       }
 
-      // Handle run_completed event: update run status
+      // Handle run_completed event: update run status and cleanup hooks
       if (data.eventType === 'run_completed') {
         const eventData = (data as any).eventData as { output?: any };
         const [runValue] = await drizzle
@@ -244,9 +244,13 @@ export function createEventsStorage(drizzle: Drizzle): Storage['events'] {
         if (runValue) {
           run = deserializeRunError(compact(runValue));
         }
+        // Delete all hooks for this run to allow token reuse
+        await drizzle
+          .delete(Schema.hooks)
+          .where(eq(Schema.hooks.runId, effectiveRunId));
       }
 
-      // Handle run_failed event: update run status
+      // Handle run_failed event: update run status and cleanup hooks
       if (data.eventType === 'run_failed') {
         const eventData = (data as any).eventData as {
           error: any;
@@ -275,6 +279,30 @@ export function createEventsStorage(drizzle: Drizzle): Storage['events'] {
         if (runValue) {
           run = deserializeRunError(compact(runValue));
         }
+        // Delete all hooks for this run to allow token reuse
+        await drizzle
+          .delete(Schema.hooks)
+          .where(eq(Schema.hooks.runId, effectiveRunId));
+      }
+
+      // Handle run_cancelled event: update run status and cleanup hooks
+      if (data.eventType === 'run_cancelled') {
+        const [runValue] = await drizzle
+          .update(Schema.runs)
+          .set({
+            status: 'cancelled',
+            completedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(Schema.runs.runId, effectiveRunId))
+          .returning();
+        if (runValue) {
+          run = deserializeRunError(compact(runValue));
+        }
+        // Delete all hooks for this run to allow token reuse
+        await drizzle
+          .delete(Schema.hooks)
+          .where(eq(Schema.hooks.runId, effectiveRunId));
       }
 
       // Handle step_created event: create step entity
