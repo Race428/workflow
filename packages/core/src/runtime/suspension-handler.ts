@@ -1,6 +1,6 @@
 import { waitUntil } from '@vercel/functions';
 import { WorkflowAPIError } from '@workflow/errors';
-import type { CreateEventWithRunIdRequest, World } from '@workflow/world';
+import type { CreateEventRequest, World } from '@workflow/world';
 import type {
   HookInvocationQueueItem,
   StepInvocationQueueItem,
@@ -56,22 +56,20 @@ export async function handleSuspension({
   );
 
   // Build hook_created events (World will atomically create hook entities)
-  const hookEvents: CreateEventWithRunIdRequest[] = hookItems.map(
-    (queueItem) => {
-      const hookMetadata =
-        typeof queueItem.metadata === 'undefined'
-          ? undefined
-          : dehydrateStepArguments(queueItem.metadata, suspension.globalThis);
-      return {
-        eventType: 'hook_created' as const,
-        correlationId: queueItem.correlationId,
-        eventData: {
-          token: queueItem.token,
-          metadata: hookMetadata,
-        },
-      };
-    }
-  );
+  const hookEvents: CreateEventRequest[] = hookItems.map((queueItem) => {
+    const hookMetadata =
+      typeof queueItem.metadata === 'undefined'
+        ? undefined
+        : dehydrateStepArguments(queueItem.metadata, suspension.globalThis);
+    return {
+      eventType: 'hook_created' as const,
+      correlationId: queueItem.correlationId,
+      eventData: {
+        token: queueItem.token,
+        metadata: hookMetadata,
+      },
+    };
+  });
 
   // Process hooks first to prevent race conditions with webhook receivers
   // All hook creations run in parallel
@@ -124,7 +122,7 @@ export async function handleSuspension({
             },
             suspension.globalThis
           );
-          const stepEvent: CreateEventWithRunIdRequest = {
+          const stepEvent: CreateEventRequest = {
             eventType: 'step_created' as const,
             correlationId: queueItem.correlationId,
             eventData: {
@@ -168,7 +166,7 @@ export async function handleSuspension({
     if (!queueItem.hasCreatedEvent) {
       ops.push(
         (async () => {
-          const waitEvent: CreateEventWithRunIdRequest = {
+          const waitEvent: CreateEventRequest = {
             eventType: 'wait_created' as const,
             correlationId: queueItem.correlationId,
             eventData: {

@@ -1,6 +1,6 @@
 import {
+  type AnyEventRequest,
   type CreateEventParams,
-  type CreateEventRequest,
   type Event,
   type EventResult,
   EventSchema,
@@ -102,7 +102,7 @@ export async function getWorkflowRunEvents(
 
 export async function createWorkflowRunEvent(
   id: string | null,
-  data: CreateEventRequest,
+  data: AnyEventRequest,
   params?: CreateEventParams,
   config?: APIConfig
 ): Promise<EventResult> {

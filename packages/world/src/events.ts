@@ -262,18 +262,27 @@ export const EventSchema = CreateEventSchema.and(
 
 // Inferred types
 export type Event = z.infer<typeof EventSchema>;
-export type CreateEventRequest = z.infer<typeof CreateEventSchema>;
 export type HookReceivedEvent = z.infer<typeof HookReceivedEventSchema>;
 
-// Export specific event types for type-safe function overloads
-export type RunCreatedEvent = z.infer<typeof RunCreatedEventSchema>;
+/**
+ * Union of all possible event request types.
+ * @internal Use CreateEventRequest or RunCreatedEventRequest instead.
+ */
+export type AnyEventRequest = z.infer<typeof CreateEventSchema>;
 
 /**
- * Event request types that require an existing runId (all events except run_created)
+ * Event request for creating a new workflow run.
+ * Must be used with runId: null since the server generates the runId.
  */
-export type CreateEventWithRunIdRequest = Exclude<
-  CreateEventRequest,
-  RunCreatedEvent
+export type RunCreatedEventRequest = z.infer<typeof RunCreatedEventSchema>;
+
+/**
+ * Event request types that require an existing runId.
+ * This is the common case for all events except run_created.
+ */
+export type CreateEventRequest = Exclude<
+  AnyEventRequest,
+  RunCreatedEventRequest
 >;
 
 export interface CreateEventParams {

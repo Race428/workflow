@@ -1,11 +1,11 @@
 import type {
   CreateEventParams,
-  CreateEventWithRunIdRequest,
+  CreateEventRequest,
   Event,
   EventResult,
   ListEventsByCorrelationIdParams,
   ListEventsParams,
-  RunCreatedEvent,
+  RunCreatedEventRequest,
 } from './events.js';
 import type { GetHookParams, Hook, ListHooksParams } from './hooks.js';
 import type { Queue } from './queue.js';
@@ -79,7 +79,7 @@ export interface Storage {
      */
     create(
       runId: null,
-      data: RunCreatedEvent,
+      data: RunCreatedEventRequest,
       params?: CreateEventParams
     ): Promise<EventResult>;
 
@@ -94,7 +94,7 @@ export interface Storage {
      */
     create(
       runId: string,
-      data: CreateEventWithRunIdRequest,
+      data: CreateEventRequest,
       params?: CreateEventParams
     ): Promise<EventResult>;
 
