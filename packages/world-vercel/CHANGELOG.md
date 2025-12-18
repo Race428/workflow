@@ -1,5 +1,11 @@
 # @workflow/world-vercel
 
+## 4.0.1-beta.22
+
+### Patch Changes
+
+- [#647](https://github.com/vercel/workflow/pull/647) [`6cd1a47`](https://github.com/vercel/workflow/commit/6cd1a47b3146770f5cb9d4c384971331aab6b28a) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Additional error debugging when failing to validate server response
+
 ## 4.0.1-beta.21
 
 ### Patch Changes
