@@ -96,14 +96,14 @@ export async function start<TArgs extends unknown[], TResult>(
       const traceCarrier = await serializeTraceCarrier();
 
       // Create run via run_created event (event-sourced architecture)
-      // Pass empty string for runId - the server generates it and returns it in the response
+      // Pass null for runId - the server generates it and returns it in the response
       const workflowArguments = dehydrateWorkflowArguments(
         args,
         ops,
         runIdPromise
       );
 
-      const result = await world.events.create('', {
+      const result = await world.events.create(null, {
         eventType: 'run_created',
         eventData: {
           deploymentId: deploymentId,

@@ -16,7 +16,7 @@ async function createRun(
     executionContext?: Record<string, unknown>;
   }
 ): Promise<WorkflowRun> {
-  const result = await storage.events.create('', {
+  const result = await storage.events.create(null, {
     eventType: 'run_created',
     eventData: data,
   });
