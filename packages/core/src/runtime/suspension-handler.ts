@@ -72,119 +72,130 @@ export async function handleSuspension({
   });
 
   // Process hooks first to prevent race conditions with webhook receivers
-  for (const hookEvent of hookEvents) {
-    try {
-      await world.events.create(runId, hookEvent);
-    } catch (err) {
-      if (WorkflowAPIError.is(err)) {
-        if (err.status === 409) {
-          console.warn(`Hook already exists, continuing: ${err.message}`);
-        } else if (err.status === 410) {
-          console.warn(
-            `Workflow run "${runId}" has already completed, skipping hook: ${err.message}`
-          );
-        } else {
-          throw err;
+  // All hook creations run in parallel
+  if (hookEvents.length > 0) {
+    await Promise.all(
+      hookEvents.map(async (hookEvent) => {
+        try {
+          await world.events.create(runId, hookEvent);
+        } catch (err) {
+          if (WorkflowAPIError.is(err)) {
+            if (err.status === 409) {
+              console.warn(`Hook already exists, continuing: ${err.message}`);
+            } else if (err.status === 410) {
+              console.warn(
+                `Workflow run "${runId}" has already completed, skipping hook: ${err.message}`
+              );
+            } else {
+              throw err;
+            }
+          } else {
+            throw err;
+          }
         }
-      } else {
-        throw err;
-      }
-    }
-  }
-
-  // Build step_created events only for steps that haven't been created yet
-  // Steps with hasCreatedEvent=true already have their event in the log
-  const stepsNeedingCreation = stepItems.filter(
-    (queueItem) => !queueItem.hasCreatedEvent
-  );
-  const stepEvents: CreateEventRequest[] = stepsNeedingCreation.map(
-    (queueItem) => {
-      const dehydratedInput = dehydrateStepArguments(
-        {
-          args: queueItem.args,
-          closureVars: queueItem.closureVars,
-        },
-        suspension.globalThis
-      );
-      return {
-        eventType: 'step_created' as const,
-        correlationId: queueItem.correlationId,
-        eventData: {
-          stepName: queueItem.stepName,
-          input: dehydratedInput as Serializable,
-        },
-      };
-    }
-  );
-
-  // Build wait_created events (only for waits that haven't been created yet)
-  const waitEvents: CreateEventRequest[] = waitItems
-    .filter((queueItem) => !queueItem.hasCreatedEvent)
-    .map((queueItem) => ({
-      eventType: 'wait_created' as const,
-      correlationId: queueItem.correlationId,
-      eventData: {
-        resumeAt: queueItem.resumeAt,
-      },
-    }));
-
-  // Process steps and waits
-  const ops: Promise<void>[] = [];
-
-  // Create step events (World creates step entities atomically)
-  // Only for steps that don't already have a step_created event
-  for (const stepEvent of stepEvents) {
-    try {
-      await world.events.create(runId, stepEvent);
-    } catch (err) {
-      if (WorkflowAPIError.is(err) && err.status === 409) {
-        console.warn(`Step already exists, continuing: ${err.message}`);
-      } else {
-        throw err;
-      }
-    }
-  }
-
-  // Create wait events
-  for (const waitEvent of waitEvents) {
-    try {
-      await world.events.create(runId, waitEvent);
-    } catch (err) {
-      if (WorkflowAPIError.is(err) && err.status === 409) {
-        console.warn(`Wait already exists, continuing: ${err.message}`);
-      } else {
-        throw err;
-      }
-    }
-  }
-
-  // Queue step execution messages for ALL pending steps
-  // (both newly created and those with existing step_created events)
-  for (const queueItem of stepItems) {
-    waitUntil(
-      Promise.all(ops).catch((opErr) => {
-        const isAbortError =
-          opErr?.name === 'AbortError' || opErr?.name === 'ResponseAborted';
-        if (!isAbortError) throw opErr;
       })
     );
+  }
 
-    await queueMessage(
-      world,
-      `__wkf_step_${queueItem.stepName}`,
-      {
-        workflowName,
-        workflowRunId: runId,
-        workflowStartedAt,
-        stepId: queueItem.correlationId,
-        traceCarrier: await serializeTraceCarrier(),
-        requestedAt: new Date(),
-      },
-      {
-        idempotencyKey: queueItem.correlationId,
-      }
+  // Build a map of stepId -> step event for steps that need creation
+  const stepsNeedingCreation = new Set(
+    stepItems
+      .filter((queueItem) => !queueItem.hasCreatedEvent)
+      .map((queueItem) => queueItem.correlationId)
+  );
+
+  // Process steps and waits in parallel
+  // Each step: create event (if needed) -> queue message
+  // Each wait: create event (if needed)
+  const ops: Promise<void>[] = [];
+
+  // Steps: create event then queue message, all in parallel
+  for (const queueItem of stepItems) {
+    ops.push(
+      (async () => {
+        // Create step event if not already created
+        if (stepsNeedingCreation.has(queueItem.correlationId)) {
+          const dehydratedInput = dehydrateStepArguments(
+            {
+              args: queueItem.args,
+              closureVars: queueItem.closureVars,
+            },
+            suspension.globalThis
+          );
+          const stepEvent: CreateEventRequest = {
+            eventType: 'step_created' as const,
+            correlationId: queueItem.correlationId,
+            eventData: {
+              stepName: queueItem.stepName,
+              input: dehydratedInput as Serializable,
+            },
+          };
+          try {
+            await world.events.create(runId, stepEvent);
+          } catch (err) {
+            if (WorkflowAPIError.is(err) && err.status === 409) {
+              console.warn(`Step already exists, continuing: ${err.message}`);
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        // Queue step execution message
+        await queueMessage(
+          world,
+          `__wkf_step_${queueItem.stepName}`,
+          {
+            workflowName,
+            workflowRunId: runId,
+            workflowStartedAt,
+            stepId: queueItem.correlationId,
+            traceCarrier: await serializeTraceCarrier(),
+            requestedAt: new Date(),
+          },
+          {
+            idempotencyKey: queueItem.correlationId,
+          }
+        );
+      })()
     );
   }
+
+  // Waits: create events in parallel (no queueing needed for waits)
+  for (const queueItem of waitItems) {
+    if (!queueItem.hasCreatedEvent) {
+      ops.push(
+        (async () => {
+          const waitEvent: CreateEventRequest = {
+            eventType: 'wait_created' as const,
+            correlationId: queueItem.correlationId,
+            eventData: {
+              resumeAt: queueItem.resumeAt,
+            },
+          };
+          try {
+            await world.events.create(runId, waitEvent);
+          } catch (err) {
+            if (WorkflowAPIError.is(err) && err.status === 409) {
+              console.warn(`Wait already exists, continuing: ${err.message}`);
+            } else {
+              throw err;
+            }
+          }
+        })()
+      );
+    }
+  }
+
+  // Wait for all step and wait operations to complete
+  waitUntil(
+    Promise.all(ops).catch((opErr) => {
+      const isAbortError =
+        opErr?.name === 'AbortError' || opErr?.name === 'ResponseAborted';
+      if (!isAbortError) throw opErr;
+    })
+  );
+  await Promise.all(ops);
 
   // Calculate minimum timeout from waits
   const now = Date.now();
